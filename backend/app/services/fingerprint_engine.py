@@ -4,7 +4,7 @@ import io
 import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 import imagehash
 import librosa
@@ -21,6 +21,7 @@ class FingerprintResult:
     fingerprint: str
     vector: np.ndarray | None = None
     canonical: str | None = None
+    metadata: dict[str, Any] | None = None
 
 
 class FingerprintEngine:
@@ -53,7 +54,7 @@ class FingerprintEngine:
             return self.code_similarity(left, right)
 
         if left.modality == "audio":
-            return self._audio_similarity(left.vector, right.vector)
+            return self._audio_landmark_similarity(left, right)
 
         return 0.0
 
@@ -107,57 +108,51 @@ class FingerprintEngine:
         hash_value = imagehash.phash(image)
         return FingerprintResult(modality="image", fingerprint=str(hash_value))
 
-    def _phash_similarity(self, left_fp: str, right_fp: str) -> float:
+    def image_hamming_distance(self, left_fp: str, right_fp: str) -> int:
         left_hash = imagehash.hex_to_hash(left_fp)
         right_hash = imagehash.hex_to_hash(right_fp)
+        return int(left_hash - right_hash)
+
+    def _phash_similarity(self, left_fp: str, right_fp: str) -> float:
+        left_hash = imagehash.hex_to_hash(left_fp)
         max_bits = left_hash.hash.size
-        distance = left_hash - right_hash
+        distance = self.image_hamming_distance(left_fp, right_fp)
         return max(0.0, 1.0 - (distance / max_bits))
 
     def _code_fingerprint(self, source_code: str) -> FingerprintResult:
         parsed = ast.parse(source_code)
-        control_flow_tokens = self._walk_control_flow(parsed)
-        canonical = "|".join(control_flow_tokens) if control_flow_tokens else "EMPTY_FLOW"
+        symbolic_tokens = self._walk_symbolic_ast(parsed)
+        canonical = "|".join(symbolic_tokens) if symbolic_tokens else "EMPTY_FLOW"
         digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return FingerprintResult(modality="code", fingerprint=digest, canonical=canonical)
-
-    def _walk_control_flow(self, node: ast.AST, depth: int = 0) -> list[str]:
-        tokens: list[str] = []
-        control_types = (
-            ast.If,
-            ast.For,
-            ast.While,
-            ast.AsyncFor,
+        return FingerprintResult(
+            modality="code",
+            fingerprint=digest,
+            canonical=canonical,
+            metadata={"normalization_applied": True},
         )
 
-        if isinstance(node, control_types):
-            label = type(node).__name__
+    def _walk_symbolic_ast(self, node: ast.AST, depth: int = 0) -> list[str]:
+        tokens: list[str] = []
+        symbolic_map: dict[type[ast.AST], str] = {
+            ast.For: "LOOP_STRUCTURE",
+            ast.While: "LOOP_STRUCTURE",
+            ast.AsyncFor: "LOOP_STRUCTURE",
+            ast.If: "IF_STRUCTURE",
+        }
+
+        if isinstance(node, ast.Name):
+            return [f"{depth}:VAR"]
+
+        label = symbolic_map.get(type(node))
+        if label is not None:
             tokens.append(f"{depth}:{label}:BEGIN")
-
-            # Recursively process nested control flow while ignoring identifier names.
-            for field in ast.iter_fields(node):
-                value = field[1]
-                if isinstance(value, list):
-                    for child in value:
-                        if isinstance(child, ast.AST):
-                            tokens.extend(self._walk_control_flow(child, depth + 1))
-                elif isinstance(value, ast.AST):
-                    tokens.extend(self._walk_control_flow(value, depth + 1))
-
+            for child in ast.iter_child_nodes(node):
+                tokens.extend(self._walk_symbolic_ast(child, depth + 1))
             tokens.append(f"{depth}:{label}:END")
             return tokens
 
-        for _, value in ast.iter_fields(node):
-            if isinstance(value, list):
-                for child in value:
-                    if isinstance(child, ast.Name):
-                        continue
-                    if isinstance(child, ast.AST):
-                        tokens.extend(self._walk_control_flow(child, depth))
-            elif isinstance(value, ast.Name):
-                continue
-            elif isinstance(value, ast.AST):
-                tokens.extend(self._walk_control_flow(value, depth))
+        for child in ast.iter_child_nodes(node):
+            tokens.extend(self._walk_symbolic_ast(child, depth))
 
         return tokens
 
@@ -174,31 +169,72 @@ class FingerprintEngine:
         with io.BytesIO(payload) as file_obj:
             y, sr = librosa.load(file_obj, sr=22050, mono=True)
 
-        chroma = librosa.feature.chroma_stft(y=y, sr=sr)
-        spectral = librosa.feature.melspectrogram(y=y, sr=sr)
+        spectrogram = np.abs(librosa.stft(y=y, n_fft=2048, hop_length=512))
+        spectral_db = librosa.amplitude_to_db(spectrogram, ref=np.max)
+        peaks = self._find_local_maxima(spectral_db)
+        landmarks = self._build_landmark_hashes(peaks)
 
-        chroma_profile = np.mean(chroma, axis=1)
-        spectral_profile = np.mean(librosa.power_to_db(spectral), axis=1)[:24]
-        vector = np.concatenate([chroma_profile, spectral_profile])
+        canonical = "|".join(sorted(landmarks)) if landmarks else "NO_LANDMARKS"
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        return FingerprintResult(
+            modality="audio",
+            fingerprint=digest,
+            canonical=canonical,
+            metadata={
+                "normalization_applied": True,
+                "peak_count": len(peaks),
+                "landmark_count": len(landmarks),
+            },
+        )
 
-        quantized = np.round(vector, 2)
-        digest = hashlib.sha256(quantized.tobytes()).hexdigest()
-        return FingerprintResult(modality="audio", fingerprint=digest, vector=quantized)
+    def _find_local_maxima(self, spectral_db: np.ndarray) -> list[tuple[int, int]]:
+        if spectral_db.size == 0:
+            return []
 
-    def _audio_similarity(self, left_vec: np.ndarray | None, right_vec: np.ndarray | None) -> float:
-        if left_vec is None or right_vec is None:
+        threshold = float(np.percentile(spectral_db, 85))
+        freq_bins, time_bins = spectral_db.shape
+        peaks: list[tuple[int, int]] = []
+
+        for t in range(1, time_bins - 1):
+            for f in range(1, freq_bins - 1):
+                value = spectral_db[f, t]
+                if value < threshold:
+                    continue
+
+                neighborhood = spectral_db[f - 1 : f + 2, t - 1 : t + 2]
+                if value >= float(np.max(neighborhood)):
+                    peaks.append((t, f))
+
+        peaks.sort(key=lambda x: (x[0], -x[1]))
+        return peaks
+
+    def _build_landmark_hashes(self, peaks: list[tuple[int, int]]) -> set[str]:
+        fan_out = 5
+        max_dt = 32
+        landmark_hashes: set[str] = set()
+
+        for i, (t1, f1) in enumerate(peaks):
+            for t2, f2 in peaks[i + 1 : i + 1 + fan_out]:
+                dt = t2 - t1
+                if dt <= 0 or dt > max_dt:
+                    continue
+                payload = f"{f1}:{f2}:{dt}".encode("utf-8")
+                landmark_hashes.add(hashlib.sha1(payload).hexdigest())
+
+        return landmark_hashes
+
+    def _audio_landmark_similarity(self, left: FingerprintResult, right: FingerprintResult) -> float:
+        if left.canonical is None or right.canonical is None:
             return 0.0
 
-        min_len = min(len(left_vec), len(right_vec))
-        if min_len == 0:
+        left_set = set(left.canonical.split("|")) if left.canonical != "NO_LANDMARKS" else set()
+        right_set = set(right.canonical.split("|")) if right.canonical != "NO_LANDMARKS" else set()
+
+        if not left_set and not right_set:
+            return 1.0
+        if not left_set or not right_set:
             return 0.0
 
-        left = left_vec[:min_len]
-        right = right_vec[:min_len]
-
-        denominator = np.linalg.norm(left) * np.linalg.norm(right)
-        if denominator == 0:
-            return 0.0
-
-        cosine = float(np.dot(left, right) / denominator)
-        return max(0.0, min(1.0, cosine))
+        intersection = len(left_set.intersection(right_set))
+        union = len(left_set.union(right_set))
+        return float(intersection / union)

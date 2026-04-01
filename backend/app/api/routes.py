@@ -54,7 +54,30 @@ async def analyze_asset(
         raise HTTPException(status_code=400, detail=f"Fingerprint generation failed: {exc}") from exc
 
     similarity = engine.similarity(original_fp, edited_fp)
-    hcs_score, tof_level = calculate_hcs(original_fp.fingerprint, edited_fp.fingerprint, similarity)
+    image_hamming_distance = None
+    image_match_calibration = None
+
+    if modality_left == "image":
+        image_hamming_distance = engine.image_hamming_distance(
+            original_fp.fingerprint,
+            edited_fp.fingerprint,
+        )
+        if image_hamming_distance == 0:
+            image_match_calibration = "Exact Copy"
+        elif image_hamming_distance < 10:
+            image_match_calibration = "Resized/Filtered Variant"
+        else:
+            image_match_calibration = "Divergent Image"
+
+    normalization_applied = modality_left in {"code", "audio"}
+    hcs_score, tof_level = calculate_hcs(
+        original_fp.fingerprint,
+        edited_fp.fingerprint,
+        similarity,
+        modality=modality_left,
+        image_hamming_distance=image_hamming_distance,
+        normalization_applied=normalization_applied,
+    )
     near_duplicate_text_match = None
 
     if modality_left == "text":
@@ -73,6 +96,9 @@ async def analyze_asset(
         user_edited_fingerprint=edited_fp.fingerprint,
         similarity_score=round(similarity, 4),
         near_duplicate_text_match=near_duplicate_text_match,
+        image_phash_hamming_distance=image_hamming_distance,
+        image_match_calibration=image_match_calibration,
+        normalization_applied=normalization_applied,
     )
 
     db_record = AssetLedger(

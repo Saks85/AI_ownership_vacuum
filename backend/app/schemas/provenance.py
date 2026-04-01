@@ -12,6 +12,9 @@ class ProvenanceCertificate(BaseModel):
     user_edited_fingerprint: str
     similarity_score: float
     near_duplicate_text_match: bool | None = None
+    image_phash_hamming_distance: int | None = None
+    image_match_calibration: str | None = None
+    normalization_applied: bool = True
 
 
 class ProvenanceResponse(BaseModel):
